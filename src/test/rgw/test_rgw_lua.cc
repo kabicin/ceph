@@ -899,7 +899,7 @@ TEST(TestRGWLuaBackground, Start)
 constexpr auto wait_time = std::chrono::milliseconds(100);
 
 template<typename T>
-const T& get_table_value(const TestBackground& b, const std::string& index) {
+T get_table_value(const TestBackground& b, const std::string& index) {
   try {
     return std::get<T>(b.get_table_value(index));
   } catch (std::bad_variant_access const& ex) {
@@ -1274,7 +1274,85 @@ TEST(TestRGWLuaBackground, TableIterate)
   EXPECT_EQ(get_table_value<long long int>(lua_background, "size"), 5);
 }
 
-TEST(TestRGWLuaBackground, TableIterateWrite)
+TEST(TestRGWLuaBackground, TableIterateEdgeCases)
+{
+  DEFINE_REQ_STATE;
+  TestBackground lua_background(pe.lua.manager.get());
+
+  const std::string request_script = R"(
+    for k, v in pairs(RGW) do
+      error("empty table visited " .. k)
+    end
+
+    RGW[""] = 1
+    local n = 0
+    for k, v in pairs(RGW) do
+      assert(k == "" and v == 1)
+      n = n + 1
+    end
+    assert(n == 1, "empty key visited " .. n .. " times")
+    RGW[""] = nil
+
+    for i = 1, 10 do RGW["key" .. i] = i end
+    n = 0
+    for k, v in pairs(RGW) do
+      RGW[k] = nil
+      n = n + 1
+    end
+    assert(n == 10, "visited " .. n .. " of 10")
+    assert(#RGW == 0)
+  )";
+
+  pe.lua.background = &lua_background;
+
+  const auto rc = lua::request::execute(nullptr, nullptr, &s, nullptr, request_script);
+  ASSERT_EQ(rc, 0);
+}
+
+TEST(TestRGWLuaBackground, TableIterateStateless)
+{
+  DEFINE_REQ_STATE;
+  TestBackground lua_background(pe.lua.manager.get());
+
+  const std::string request_script = R"(
+    for i = 1, 100 do RGW["stable" .. i] = i end
+
+    local f, s, c = pairs(RGW)
+    assert(s == nil and c == nil)
+    local first = f(s, c)
+    local second = f(s, first)
+    assert(f(s, c) == first, "calling with the same control did not repeat")
+    assert(f(s, first) == second, "calling with the same control did not repeat")
+
+    local n1 = 0
+    for k in f, s, c do n1 = n1 + 1; if n1 == 10 then break end end
+    local n2 = 0
+    for k in f, s, c do n2 = n2 + 1 end
+    assert(n2 == 100, "second loop visited " .. n2 .. " of 100")
+
+    local seen, i = {}, 0
+    for k, v in pairs(RGW) do
+      if k:sub(1, 6) == "stable" then
+        assert(not seen[k], k .. " visited twice")
+        seen[k] = true
+      end
+      i = i + 1
+      for j = 1, 5 do RGW["new" .. i .. "_" .. j] = j end
+      RGW["new" .. i .. "_1"] = nil
+    end
+    for j = 1, 100 do assert(seen["stable" .. j], "stable" .. j .. " never visited") end
+  )";
+
+  pe.lua.background = &lua_background;
+
+  const auto memory_limit = s.cct->_conf->rgw_lua_max_memory_per_state;
+  s.cct->_conf->rgw_lua_max_memory_per_state = 0;
+  const auto rc = lua::request::execute(nullptr, nullptr, &s, nullptr, request_script);
+  s.cct->_conf->rgw_lua_max_memory_per_state = memory_limit;
+  ASSERT_EQ(rc, 0);
+}
+
+TEST(TestRGWLuaBackground, TableIterateWriteMiddleElement)
 {
   DEFINE_REQ_STATE;
   TestBackground lua_background(pe.lua.manager.get());
@@ -1285,23 +1363,99 @@ TEST(TestRGWLuaBackground, TableIterateWrite)
     RGW["c"] = 3
     RGW["d"] = 4
     RGW["e"] = 5
-    counter = 0 
+    local total = #RGW
+    local middle = total // 2 + 1
+    local counter = 0
+    local erased_key
     for k, v in pairs(RGW) do
       counter = counter + 1
-      if tostring(k) == "c" then
-        RGW["c"] = nil
-        print("'c' is deleted and iterator moves")
-        assert(tostring(k) ~= "c")
+      if counter == middle then
+        erased_key = k
+        RGW[erased_key] = nil
+        print("middle element '" .. erased_key .. "' is deleted")
       end
     end
-    assert(counter == 4)
+    assert(counter == total)
+    assert(RGW[erased_key] == nil)
   )";
 
   pe.lua.background = &lua_background;
 
   const auto rc = lua::request::execute(nullptr, nullptr, &s, nullptr, request_script);
   ASSERT_EQ(rc, 0);
-  EXPECT_EQ(lua_background.get_table_value("c"), TestBackground::empty_table_value);
+}
+
+TEST(TestRGWLuaBackground, TableIterateWriteFutureElement)
+{
+  DEFINE_REQ_STATE;
+  TestBackground lua_background(pe.lua.manager.get());
+
+  const std::string request_script = R"(
+    RGW["a"] = 1
+    RGW["b"] = 2
+    RGW["c"] = 3
+    RGW["d"] = 4
+    RGW["e"] = 5
+    local order = {}
+    for k, v in pairs(RGW) do
+      table.insert(order, k)
+    end
+    local total = #order
+    local erased_key = order[3]
+    local counter = 0
+    local seen = {}
+    for k, v in pairs(RGW) do
+      counter = counter + 1
+      seen[k] = true
+      if counter == 1 then
+        RGW[erased_key] = nil
+        print("future element '" .. erased_key .. "' is deleted")
+      end
+    end
+    assert(counter == total - 1)
+    assert(not seen[erased_key])
+    assert(RGW[erased_key] == nil)
+  )";
+
+  pe.lua.background = &lua_background;
+
+  const auto rc = lua::request::execute(nullptr, nullptr, &s, nullptr, request_script);
+  ASSERT_EQ(rc, 0);
+}
+
+TEST(TestRGWLuaBackground, TableIterateWriteNextElement)
+{
+  DEFINE_REQ_STATE;
+  TestBackground lua_background(pe.lua.manager.get());
+
+  const std::string request_script = R"(
+    RGW["a"] = 1
+    RGW["b"] = 2
+    RGW["c"] = 3
+    RGW["d"] = 4
+    RGW["e"] = 5
+    local order = {}
+    for k, v in pairs(RGW) do
+      table.insert(order, k)
+    end
+    local erased_key = order[2]
+    local counter = 0
+    for k, v in pairs(RGW) do
+      counter = counter + 1
+      assert(k ~= erased_key, "erased key '" .. erased_key .. "' was visited")
+      if counter == 1 then
+        RGW[erased_key] = nil
+        print("next element '" .. erased_key .. "' is deleted")
+      end
+    end
+    assert(counter == 4, "visited " .. counter .. " of 4")
+    assert(RGW[erased_key] == nil)
+  )";
+
+  pe.lua.background = &lua_background;
+
+  const auto rc = lua::request::execute(nullptr, nullptr, &s, nullptr, request_script);
+  ASSERT_EQ(rc, 0);
 }
 
 TEST(TestRGWLuaBackground, TableIncrement)
@@ -1586,6 +1740,164 @@ TEST(TestRGWLuaBackground, TableIterateStepByStep)
   EXPECT_EQ(get_table_value<long long int>(lua_background, "count"), 2);
 
   lua_background.shutdown();
+}
+
+int execute_concurrently(const RGWProcessEnv& pe, const std::vector<std::string>& scripts)
+{
+  std::atomic<int> failures = 0;
+  std::vector<std::thread> threads;
+  for (const auto& script : scripts) {
+    threads.emplace_back([&pe, &script, &failures] {
+      RGWEnv e;
+      req_state s(g_ceph_context, pe, &e, 0);
+      if (lua::request::execute(nullptr, nullptr, &s, nullptr, script) != 0) {
+        ++failures;
+      }
+    });
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+  return failures;
+}
+
+TEST(TestRGWLuaBackground, TableConcurrentAccess)
+{
+  RGWProcessEnv pe;
+  pe.lua.manager = std::make_unique<TestLuaManager>();
+  TestBackground lua_background(pe.lua.manager.get());
+  pe.lua.background = &lua_background;
+
+  constexpr int counters = 8;
+  constexpr int strings = 200;
+  constexpr int ops = 2000;
+  for (int i = 1; i <= counters; ++i) {
+    lua_background.put_table_value(fmt::format("c{}", i), 0LL);
+  }
+  for (int i = 1; i <= strings; ++i) {
+    lua_background.put_table_value(fmt::format("s{}", i), fmt::format("value{}", i));
+  }
+
+  const auto increment_script = fmt::format(R"(
+    for i = 1, {} do RGW.increment("c" .. (i % {} + 1)) end
+  )", ops, counters);
+  const auto read_script = fmt::format(R"(
+    for i = 1, {} do assert(type(RGW["s" .. (i % {} + 1)]) == "string") end
+  )", ops, strings);
+  const auto grow_script = [ops](int id) {
+    return fmt::format(R"(
+      for i = 1, {} do RGW["g{}-" .. i] = i end
+    )", ops, id);
+  };
+  const auto churn_script = fmt::format(R"(
+    for i = 1, {} do RGW["t"] = i; RGW["t"] = nil end
+  )", ops);
+  // const std::string iterate_script = R"(
+  //   for round = 1, 5 do
+  //     for k, v in pairs(RGW) do
+  //       assert(type(k) == "string")
+  //       assert(type(v) == "number" or type(v) == "string")
+  //     end
+  //   end
+  // )";
+
+  const std::vector<std::string> scripts = {
+    increment_script, increment_script,
+    read_script, read_script,
+    grow_script(1), grow_script(2),
+    churn_script,
+    // iterate_script, iterate_script,
+  };
+  EXPECT_EQ(execute_concurrently(pe, scripts), 0);
+
+  long long int total = 0;
+  for (int i = 1; i <= counters; ++i) {
+    total += get_table_value<long long int>(lua_background, fmt::format("c{}", i));
+  }
+  EXPECT_EQ(total, 2 * ops);
+}
+
+TEST(TestRGWLuaBackground, TableEntryLimitConcurrentWriters)
+{
+  RGWProcessEnv pe;
+  pe.lua.manager = std::make_unique<TestLuaManager>();
+  TestBackground lua_background(pe.lua.manager.get());
+  pe.lua.background = &lua_background;
+
+  constexpr int writers = 4;
+  constexpr int keys_per_writer = lua::MAX_LUA_KEY_ENTRIES / writers + 5000;
+  std::vector<std::string> scripts;
+  for (int w = 0; w < writers; ++w) {
+    scripts.push_back(fmt::format(R"(
+      for i = 1, {} do pcall(function() RGW["w{}-" .. i] = i end) end
+    )", keys_per_writer, w));
+  }
+  EXPECT_EQ(execute_concurrently(pe, scripts), 0);
+
+  const auto check_script = fmt::format(R"(
+    local n = #RGW
+    assert(n <= {} + 1, "table holds " .. n .. " entries")
+    assert(n >= {} - {}, "table holds " .. n .. " entries")
+  )", lua::MAX_LUA_KEY_ENTRIES, lua::MAX_LUA_KEY_ENTRIES, writers);
+  EXPECT_EQ(execute_concurrently(pe, {check_script}), 0);
+}
+
+TEST(TestRGWLuaBackground, TableIterateWhileOthersWrite)
+{
+  RGWProcessEnv pe;
+  pe.lua.manager = std::make_unique<TestLuaManager>();
+  TestBackground lua_background(pe.lua.manager.get());
+  pe.lua.background = &lua_background;
+
+  constexpr int stable = 300;
+  for (int i = 1; i <= stable; ++i) {
+    lua_background.put_table_value(fmt::format("stable{}", i), static_cast<long long>(i));
+  }
+
+  std::vector<std::string> scripts;
+  for (int r = 0; r < 2; ++r) {
+    scripts.push_back(fmt::format(R"(
+      for loop = 1, 10 do
+        local seen, n = {{}}, 0
+        for k, v in pairs(RGW) do
+          if k:sub(1, 6) == "stable" then
+            if seen[k] then error("loop " .. loop .. ": " .. k .. " visited twice") end
+            if v ~= tonumber(k:sub(7)) then error(k .. " has value " .. tostring(v)) end
+            seen[k] = true
+            n = n + 1
+          end
+        end
+        if n ~= {} then error("loop " .. loop .. ": saw " .. n .. " of {} stable keys") end
+      end
+    )", stable, stable));
+  }
+  for (int w = 0; w < 4; ++w) {
+    scripts.push_back(fmt::format(R"(
+      for i = 1, 4000 do
+        local k = "w{}-" .. i
+        RGW[k] = i
+        if i % 16 ~= 0 then RGW[k] = nil end
+      end
+    )", w));
+  }
+
+  auto& conf = g_ceph_context->_conf;
+  const auto memory_limit = conf->rgw_lua_max_memory_per_state;
+  const auto runtime_limit = conf->rgw_lua_max_runtime_per_state;
+  conf->rgw_lua_max_memory_per_state = 0;
+  conf->rgw_lua_max_runtime_per_state = 0;
+  const auto failures = execute_concurrently(pe, scripts);
+  conf->rgw_lua_max_memory_per_state = memory_limit;
+  conf->rgw_lua_max_runtime_per_state = runtime_limit;
+  EXPECT_EQ(failures, 0);
+
+  const auto check_script = fmt::format(R"(
+    local n = 0
+    for k in pairs(RGW) do n = n + 1 end
+    assert(n == #RGW, "pairs saw " .. n .. ", #RGW is " .. #RGW)
+    assert(n == {} + 4 * 250, "table holds " .. n)
+  )", stable);
+  EXPECT_EQ(execute_concurrently(pe, {check_script}), 0);
 }
 
 TEST(TestRGWLua, TracingSetAttribute)

@@ -2,22 +2,178 @@
 #include "common/dout.h"
 #include "rgw_common.h"
 #include <string>
-#include <set>
-#include <unordered_map>
 #include <variant>
 #include <shared_mutex>
+#include <mutex>
+#include <atomic>
 #include <boost/lockfree/queue.hpp>
 #include "rgw_lua_utils.h"
 #include "rgw_realm_reloader.h"
+#include "rgw_sal.h"
+#include <tbb/concurrent_unordered_map.h>
+#include <tbb/spin_rw_mutex.h>
 
 namespace rgw::lua {
 
 //Interval between each execution of the script is set to 5 seconds
 constexpr const int INIT_EXECUTE_INTERVAL = 5;
 
-//Writeable meta table named RGW with mutex protection
 using BackgroundMapValue = std::variant<std::string, long long int, double, bool>;
-using BackgroundMap  = std::unordered_map<std::string, BackgroundMapValue>;
+
+//Writeable meta table named RGW
+class BackgroundMap {
+
+  struct backgroundMapEntry {
+    mutable tbb::spin_rw_mutex mtx;
+    BackgroundMapValue value{};
+    bool alive = false;
+  };
+
+  tbb::concurrent_unordered_map<std::string, backgroundMapEntry> map_;
+  alignas(64) std::atomic<std::size_t> live_{0};
+
+public:
+  // Write to one element
+  class accessor {
+    tbb::spin_rw_mutex::scoped_lock lock_;
+    backgroundMapEntry* entry_ = nullptr;
+    friend class BackgroundMap;
+
+  public:
+    BackgroundMapValue& operator*() const { return entry_->value; }
+    BackgroundMapValue* operator->() const { return &entry_->value; }
+    void release() {
+      if (entry_) {
+        lock_.release();
+        entry_ = nullptr;
+      }
+    }
+  };
+
+  // Read from one element
+  class const_accessor {
+    tbb::spin_rw_mutex::scoped_lock lock_;
+    const backgroundMapEntry* entry_ = nullptr;
+    friend class BackgroundMap;
+  public:
+    const BackgroundMapValue& operator*() const { return entry_->value; }
+    const BackgroundMapValue* operator->() const { return &entry_->value; }
+    void release() {
+      if (entry_) {
+        lock_.release();
+        entry_ = nullptr;
+      }
+    }
+  };
+
+  bool insert(accessor& a, const std::string& key) {
+    auto it = map_.emplace(std::piecewise_construct,
+      std::forward_as_tuple(key), std::forward_as_tuple()).first;
+    a.lock_.acquire(it->second.mtx, true);
+    a.entry_ = &it->second;
+    bool fresh = !it->second.alive;
+    if (fresh) {
+      it->second.alive = true;
+      live_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return fresh;
+  }
+
+  bool find(accessor& a, const std::string& key) {
+    auto it = map_.find(key);
+    if (it == map_.end()) {
+      return false;
+    }
+    a.lock_.acquire(it->second.mtx, true);
+    if (!it->second.alive) {
+      a.lock_.release();
+      return false;
+    }
+    a.entry_ = &it->second;
+    return true;
+  }
+
+  bool find(const_accessor& a, const std::string& key) const {
+    auto it = map_.find(key);
+    if (it == map_.end()) {
+      return false;
+    }
+    a.lock_.acquire(it->second.mtx, false);
+    if (!it->second.alive) {
+      a.lock_.release();
+      return false;
+    }
+    a.entry_ = &it->second;
+    return true;
+  }
+
+  bool erase(const std::string& key) {
+    auto it = map_.find(key);
+    if (it == map_.end()) {
+      return false;
+    }
+    tbb::spin_rw_mutex::scoped_lock l(it->second.mtx, true);
+    bool was = it->second.alive;
+    it->second.alive = false;
+    it->second.value = BackgroundMapValue{};
+    if (was) {
+      live_.fetch_sub(1, std::memory_order_relaxed);
+    }
+    return was;
+  }
+
+  // Erase the element held by the accessor and release its lock
+  void erase(accessor& a) {
+    if (!a.entry_) {
+      return;
+    }
+    if (a.entry_->alive) {
+      a.entry_->alive = false;
+      live_.fetch_sub(1, std::memory_order_relaxed);
+    }
+    a.entry_->value = BackgroundMapValue{};
+    a.release();
+  }
+
+  std::size_t size() const {
+    return live_.load(std::memory_order_relaxed);
+  }
+
+  bool empty() const {
+    return size() == 0;
+  }
+  
+  std::size_t capacity_used() const { return map_.size(); }
+
+  bool next(const std::string* prev, std::string& key, BackgroundMapValue& value) const {
+    auto it = map_.begin();
+    if (prev) {
+      it = map_.find(*prev);
+      if (it == map_.end()) {
+        return false;
+      }
+      ++it;
+    }
+    for (; it != map_.end(); ++it) {
+      tbb::spin_rw_mutex::scoped_lock l(it->second.mtx, false);
+      if (it->second.alive) {
+        key = it->first;
+        value = it->second.value;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  template <typename F> void for_each(F&& f) {
+    for (auto& kv : map_) {
+      tbb::spin_rw_mutex::scoped_lock l(kv.second.mtx, true);
+      if (kv.second.alive) {
+        f(kv.first, kv.second.value);
+      }
+    }
+  }
+};
 
 struct RGWTable : EmptyMetaTable {
 
@@ -29,40 +185,40 @@ struct RGWTable : EmptyMetaTable {
   static int IndexClosure(lua_State* L) {
     std::ignore = table_name_upvalue(L);
     const auto map = reinterpret_cast<BackgroundMap*>(lua_touserdata(L, lua_upvalueindex(SECOND_UPVAL)));
-    auto& mtx = *reinterpret_cast<std::mutex*>(lua_touserdata(L, lua_upvalueindex(THIRD_UPVAL)));
     const char* index = luaL_checkstring(L, 2);
 
     if (strcasecmp(index, INCREMENT) == 0) {
       lua_pushlightuserdata(L, map);
-      lua_pushlightuserdata(L, &mtx);
       lua_pushboolean(L, false /*increment*/);
-      lua_pushcclosure(L, increment_by, THREE_UPVALS);
+      lua_pushcclosure(L, increment_by, TWO_UPVALS);
       return ONE_RETURNVAL;
-    } 
+    }
     if (strcasecmp(index, DECREMENT) == 0) {
       lua_pushlightuserdata(L, map);
-      lua_pushlightuserdata(L, &mtx);
       lua_pushboolean(L, true /*decrement*/);
-      lua_pushcclosure(L, increment_by, THREE_UPVALS);
+      lua_pushcclosure(L, increment_by, TWO_UPVALS);
       return ONE_RETURNVAL;
     }
 
-    std::lock_guard l(mtx);
-
-    const auto it = map->find(std::string(index));
-    if (it == map->end()) {
-      lua_pushnil(L);
-    } else {
-      std::visit([L](auto&& value) { pushvalue(L, value); }, it->second);
+    BackgroundMapValue value;
+    bool found;
+    {
+      BackgroundMap::const_accessor accessor;
+      found = map->find(accessor, std::string(index));
+      if (found) {
+        value = *accessor;
+      }
     }
+    if (!found) {
+      lua_pushnil(L);
+      return ONE_RETURNVAL;
+    }
+    std::visit([L](auto&& value) { pushvalue(L, value); }, value);
     return ONE_RETURNVAL;
   }
 
   static int LenClosure(lua_State* L) {
     const auto map = reinterpret_cast<BackgroundMap*>(lua_touserdata(L, lua_upvalueindex(FIRST_UPVAL)));
-    auto& mtx = *reinterpret_cast<std::mutex*>(lua_touserdata(L, lua_upvalueindex(SECOND_UPVAL)));
-
-    std::lock_guard l(mtx);
 
     lua_pushinteger(L, map->size());
 
@@ -70,16 +226,13 @@ struct RGWTable : EmptyMetaTable {
   }
 
   static int NewIndexClosure(lua_State* L) {
-    const auto name = table_name_upvalue(L);
+    std::ignore = table_name_upvalue(L);
     const auto map = reinterpret_cast<BackgroundMap*>(lua_touserdata(L, lua_upvalueindex(SECOND_UPVAL)));
-    auto& mtx = *reinterpret_cast<std::mutex*>(lua_touserdata(L, lua_upvalueindex(THIRD_UPVAL)));
     const auto index = luaL_checkstring(L, 2);
     
     if (strcasecmp(index, INCREMENT) == 0 || strcasecmp(index, DECREMENT) == 0) {
         return luaL_error(L, "increment/decrement are reserved function names for RGW");
     }
-
-    std::unique_lock l(mtx);
 
     size_t len;
     BackgroundMapValue value;
@@ -88,10 +241,7 @@ struct RGWTable : EmptyMetaTable {
     switch (value_type) {
       case LUA_TNIL:
         // erase the element. since in lua: "t[index] = nil" is removing the entry at "t[index]"
-        if (const auto it = map->find(index); it != map->end()) {
-          // index was found
-          update_erased_iterator<BackgroundMap>(L, name, it, map->erase(it));
-        }
+        map->erase(index);
         return NO_RETURNVAL;
       case LUA_TBOOLEAN:
         value = static_cast<bool>(lua_toboolean(L, 3));
@@ -113,7 +263,6 @@ struct RGWTable : EmptyMetaTable {
         break;
       }
       default:
-        l.unlock();
         return luaL_error(L, "unsupported value type for RGW table");
     }
 
@@ -121,18 +270,22 @@ struct RGWTable : EmptyMetaTable {
       > MAX_LUA_VALUE_SIZE) {
       return luaL_error(L, "Lua maximum size of entry limit exceeded");
     } else if (map->size() > MAX_LUA_KEY_ENTRIES) {
-      l.unlock();
       return luaL_error(L, "Lua max number of entries limit exceeded");
     } else {
-      map->insert_or_assign(index, value);
+      BackgroundMap::accessor accessor;
+      const bool inserted = map->insert(accessor, std::string(index));
+      if (inserted && map->size() > MAX_LUA_KEY_ENTRIES + 1) {
+        map->erase(accessor);
+        return luaL_error(L, "Lua max number of entries limit exceeded");
+      }
+      *accessor = value;
     }
 
     return NO_RETURNVAL;
   }
 
-  static int PairsClosure(lua_State* L) {
-    return Pairs<BackgroundMap>(L);
-  }
+  static int PairsClosure(lua_State* L);
+  static int iterator_next(lua_State* L);
 };
 
 class Background : public RGWRealmReloader::Pauser {
@@ -149,7 +302,6 @@ private:
   rgw::sal::LuaManager* lua_manager; 
   CephContext* const cct;
   std::thread runner;
-  mutable std::mutex table_mutex;
   std::mutex cond_mutex;
   std::mutex pause_mutex;
   std::condition_variable cond;
@@ -176,11 +328,13 @@ private:
   void start();
   void shutdown();
   void create_background_metatable(lua_State* L);
-  const BackgroundMapValue& get_table_value(const std::string& key) const;
+  BackgroundMapValue get_table_value(const std::string& key) const;
+
   template<typename T>
   void put_table_value(const std::string& key, T value) {
-    std::unique_lock cond_lock(table_mutex);
-    rgw_map[key] = value;
+    BackgroundMap::accessor accessor;
+    rgw_map.insert(accessor, key);
+    *accessor = value;
   }
 
   // update the manager after 

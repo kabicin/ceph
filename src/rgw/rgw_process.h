@@ -14,6 +14,9 @@
 
 #include <atomic>
 
+#include "rgw_metrics.h"
+#include <prometheus/registry.h>
+
 #define dout_context g_ceph_context
 
 
@@ -147,7 +150,8 @@ extern int process_request(const RGWProcessEnv& penv,
                            std::string* user,
                            ceph::coarse_real_clock::duration* latency,
                            int* http_ret = nullptr,
-                           uint64_t* rdma_bytes = nullptr);
+                           uint64_t* rdma_bytes = nullptr,
+                           RGWMetrics* metrics = nullptr);
 
 extern int rgw_process_authenticated(RGWHandler_REST* handler,
                                      RGWOp*& op,
@@ -155,6 +159,7 @@ extern int rgw_process_authenticated(RGWHandler_REST* handler,
                                      req_state* s,
 				                             optional_yield y,
                                      rgw::sal::Driver* driver,
-                                     bool skip_retarget = false);
+                                     bool skip_retarget = false,
+                                     RGWMetrics* metrics = nullptr);
 
 #undef dout_context

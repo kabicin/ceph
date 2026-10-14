@@ -9,6 +9,7 @@
 #include <iomanip>  // for std::quoted
 #include <string_view>
 #include <utility>
+#include <chrono>
 #include "rgw_auth_registry.h"
 #include "rgw_dmclock_scheduler.h"
 #include "rgw_rest.h"
@@ -238,7 +239,8 @@ static int execute_request_lua_script(RGWOp * const op,
                                       req_state * const s,
                                       const rgw::lua::context ctx,
                                       const std::string_view read_error,
-                                      const std::string_view execute_error)
+                                      const std::string_view execute_error,
+                                      RGWMetrics* metrics)
 {
   const auto op_type = op->get_type();
 
@@ -246,7 +248,7 @@ static int execute_request_lua_script(RGWOp * const op,
       RGW_OP_DELETE_MULTI_OBJ == op_type) {
     return 0;
   }
-
+  
   const auto [script, rc] = rgw::lua::read_script_or_bytecode(
     s, s->penv.lua.manager.get(), s->bucket_tenant, s->yield, ctx);
 
@@ -260,10 +262,17 @@ static int execute_request_lua_script(RGWOp * const op,
   }
 
   int script_return_code = 0;
+  auto start = std::chrono::steady_clock::now();
   if (const auto execute_rc = rgw::lua::request::execute(
         s->penv.rest, s->penv.olog.get(), s, op, script, script_return_code);
       execute_rc < 0) {
     ldpp_dout(op, 5) << execute_error << execute_rc << dendl;
+  }      
+  auto end = std::chrono::steady_clock::now();
+  double seconds = std::chrono::duration<double>(end-start).count();
+  if (metrics) {
+    metrics->luaPostAuths.count.Increment();
+    metrics->luaPostAuths.duration.Observe(seconds);
   }
 
   if (-EPERM == script_return_code) {
@@ -273,28 +282,29 @@ static int execute_request_lua_script(RGWOp * const op,
   return 0;
 }
 
-static int execute_post_auth_lua_script(RGWOp * const op, req_state * const s)
+static int execute_post_auth_lua_script(RGWOp * const op, req_state * const s, RGWMetrics* metrics)
 {
   constexpr std::string_view error = "WARNING: failed to execute post authorization script. error: ";
 
   return execute_request_lua_script(
-    op, s, rgw::lua::context::postAuth, error, error);
+    op, s, rgw::lua::context::postAuth, error, error, metrics);
 }
 
-static int execute_pre_request_lua_script(RGWOp * const op, req_state * const s)
+static int execute_pre_request_lua_script(RGWOp * const op, req_state * const s, RGWMetrics* metrics)
 {
   constexpr std::string_view error = "WARNING: failed to execute pre request script. error: ";
 
   return execute_request_lua_script(
-    op, s, rgw::lua::context::preRequest, error, error);
+    op, s, rgw::lua::context::preRequest, error, error, metrics);
 }
 
-static void execute_post_request_lua_script(RGWOp * const op, req_state * const s)
+static void execute_post_request_lua_script(RGWOp * const op, req_state * const s, RGWMetrics* metrics)
 {
   execute_request_lua_script(
     op, s, rgw::lua::context::postRequest,
     "WARNING: failed to read post request script. error: ",
-    "WARNING: failed to execute post request script. error: ");
+    "WARNING: failed to execute post request script. error: ",
+    metrics);
 }
 
 int rgw_process_authenticated(RGWHandler_REST * const handler,
@@ -303,7 +313,8 @@ int rgw_process_authenticated(RGWHandler_REST * const handler,
                               req_state * const s,
 			                        optional_yield y,
                               rgw::sal::Driver* driver,
-                              const bool skip_retarget)
+                              const bool skip_retarget,
+                              RGWMetrics* metrics)
 {
   ldpp_dout(op, 2) << "init permissions" << dendl;
   int ret = handler->init_permissions(op, y);
@@ -397,7 +408,7 @@ int rgw_process_authenticated(RGWHandler_REST * const handler,
     return -ERR_RATE_LIMITED;
   }
 
-  ret = execute_post_auth_lua_script(op, s);
+  ret = execute_post_auth_lua_script(op, s, metrics);
   if (ret < 0) {
     return ret;
   }
@@ -425,7 +436,8 @@ int process_request(const RGWProcessEnv& penv,
                     string* user,
                     ceph::coarse_real_clock::duration* latency,
                     int* http_ret,
-                    uint64_t* rdma_bytes)
+                    uint64_t* rdma_bytes,
+                    RGWMetrics* metrics)
 {
   int ret = client_io->init(g_ceph_context);
   rgw::sal::Driver* driver = penv.driver;
@@ -528,7 +540,7 @@ int process_request(const RGWProcessEnv& penv,
     }
 
     s->trace_enabled = tracing::rgw::tracer.is_enabled();
-    ret = execute_pre_request_lua_script(op, s);
+    ret = execute_pre_request_lua_script(op, s, metrics);
     if (ret < 0) {
       abort_early(s, op, ret, handler, yield);
       goto done;
@@ -536,7 +548,7 @@ int process_request(const RGWProcessEnv& penv,
     s->trace = tracing::rgw::tracer.start_trace(op->name(), s->trace_enabled);
     s->trace->SetAttribute(tracing::rgw::TRANS_ID, s->trans_id);
 
-    ret = rgw_process_authenticated(handler, op, req, s, yield, driver);
+    ret = rgw_process_authenticated(handler, op, req, s, yield, driver, metrics);
     if (ret < 0) {
       abort_early(s, op, ret, handler, yield);
       goto done;
@@ -562,7 +574,7 @@ done:
         s->trace->SetAttribute(tracing::rgw::OBJECT_NAME, s->object->get_name());
       }
     }
-    execute_post_request_lua_script(op, s);
+    execute_post_request_lua_script(op, s, metrics);
   }
 
   try {
